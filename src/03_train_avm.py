@@ -74,8 +74,8 @@ def train_and_evaluate() -> None:
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     FIGURES_DIR.mkdir(parents=True, exist_ok=True)
 
-    con = duckdb.connect()
-    df = con.execute(f"SELECT * FROM read_parquet('{INPUT_PATH.as_posix()}')").df()
+    with duckdb.connect() as con:
+        df = con.execute(f"SELECT * FROM read_parquet('{INPUT_PATH.as_posix()}')").df()
 
     # Out-of-Time (OOT) split: Train 2023_08 - 2024_05 | Test OOT: 2024_06
     train_df = df[df["snapshot_month"] < "2024_06"].copy()
@@ -96,7 +96,7 @@ def train_and_evaluate() -> None:
         ]
     )
 
-    # Baseline: Hedonic Ridge Regression
+    # Baseline: Hedonic Ridge Regression + Duan's Smearing Retransformation
     ridge_pipeline = Pipeline(
         steps=[
             ("prep", ColumnTransformer(
@@ -109,7 +109,8 @@ def train_and_evaluate() -> None:
         ]
     )
     ridge_pipeline.fit(X_train, y_train_log)
-    ridge_pred_sqm = np.exp(ridge_pipeline.predict(X_test))
+    ridge_smearing = float(np.mean(np.exp(y_train_log - ridge_pipeline.predict(X_train))))
+    ridge_pred_sqm = np.exp(ridge_pipeline.predict(X_test)) * ridge_smearing
     ridge_pred_total = ridge_pred_sqm * test_df["square_meters"].values
 
     # Primary AVM Model: XGBoost Regressor
@@ -130,21 +131,33 @@ def train_and_evaluate() -> None:
     )
     xgb_model.fit(X_train_proc, y_train_log)
 
-    xgb_pred_sqm = np.exp(xgb_model.predict(X_test_proc))
+    # Duan's smearing estimator computed strictly on training residuals to remove log-retransformation bias
+    train_log_pred = xgb_model.predict(X_train_proc)
+    duan_smearing_factor = float(np.mean(np.exp(y_train_log - train_log_pred)))
+
+    xgb_pred_sqm = np.exp(xgb_model.predict(X_test_proc)) * duan_smearing_factor
     xgb_pred_total = xgb_pred_sqm * test_df["square_meters"].values
 
     y_test_total = test_df["price"].values
     metrics_ridge = evaluate_predictions(y_test_total, ridge_pred_total)
     metrics_xgb = evaluate_predictions(y_test_total, xgb_pred_total)
 
-    print("=== OUT-OF-TIME VALIDATION RESULTS (TEST SET: 2024_06, N = 6,598) ===")
+    print(f"=== OUT-OF-TIME VALIDATION RESULTS (TEST SET: 2024_06, N = {len(test_df):,}) ===")
+    print(f"Duan's Smearing Correction Factor (XGBoost): {duan_smearing_factor:.4f}\n")
     comparison_df = pd.DataFrame(
         [metrics_ridge, metrics_xgb],
         index=["Baseline (Hedonic Ridge)", "AVM Model (XGBoost)"],
-    )
-    print(comparison_df.round(2).to_string())
+    ).round(2)
+    print(comparison_df.to_string())
 
-    joblib.dump({"preprocessor": preprocessor, "model": xgb_model}, MODELS_DIR / "avm_xgb_bundle.joblib")
+    joblib.dump(
+        {
+            "preprocessor": preprocessor,
+            "model": xgb_model,
+            "duan_smearing_factor": duan_smearing_factor,
+        },
+        MODELS_DIR / "avm_xgb_bundle.joblib",
+    )
 
     test_df["avm_pred_price_sqm"] = xgb_pred_sqm
     test_df["avm_pred_price"] = xgb_pred_total
@@ -152,13 +165,16 @@ def train_and_evaluate() -> None:
     test_df.to_parquet(PREDICTIONS_PATH, index=False)
 
     # Plot 1: Actual vs Predicted (OOT 2024_06)
+    mape_display = comparison_df.loc["AVM Model (XGBoost)", "MAPE_pct"]
+    r2_display = metrics_xgb["R2"]
+
     plt.figure(figsize=(8, 6))
     plt.scatter(y_test_total / 1e6, xgb_pred_total / 1e6, alpha=0.25, s=12, color="#1f77b4")
     max_val = max(y_test_total.max(), xgb_pred_total.max()) / 1e6
     plt.plot([0, max_val], [0, max_val], "r--", lw=1.5, label="Perfect Valuation (y = x)")
     plt.xlabel("Listing Price (M PLN)")
     plt.ylabel("AVM XGBoost Valuation (M PLN)")
-    plt.title(f"AVM Out-of-Time Performance (2024_06) | MAPE: {metrics_xgb['MAPE_pct']:.2f}% | R²: {metrics_xgb['R2']:.3f}")
+    plt.title(f"AVM Out-of-Time Performance (2024_06) | MAPE: {mape_display:.2f}% | R²: {r2_display:.3f}")
     plt.legend()
     plt.grid(alpha=0.3)
     plt.tight_layout()
@@ -180,10 +196,16 @@ def train_and_evaluate() -> None:
     plt.close()
 
     # Plot 3: Hedonic Market Index & Short-Term Projection (H2 2024)
-    df_with_dummies = pd.get_dummies(df[NUMERIC_FEATURES + CATEGORICAL_FEATURES], drop_first=True)
-    df_with_dummies = df_with_dummies.fillna(df_with_dummies.median())
-    month_dummies = pd.get_dummies(df["snapshot_month"], prefix="m", drop_first=True)
-    X_hedonic = pd.concat([df_with_dummies.drop(columns=["month_idx", "is_bk2_period"]), month_dummies], axis=1)
+    hedonic_num_cols = [c for c in NUMERIC_FEATURES if c not in ("month_idx", "is_bk2_period")]
+    hedonic_prep = ColumnTransformer(
+        transformers=[
+            ("num", Pipeline([("imp", SimpleImputer(strategy="median")), ("sc", StandardScaler())]), hedonic_num_cols),
+            ("cat", OneHotEncoder(drop="first", handle_unknown="ignore", sparse_output=False), CATEGORICAL_FEATURES),
+            ("month", OneHotEncoder(drop="first", sparse_output=False), ["snapshot_month"]),
+        ]
+    )
+    X_hedonic = hedonic_prep.fit_transform(df[hedonic_num_cols + CATEGORICAL_FEATURES + ["snapshot_month"]])
+    hedonic_feature_names = list(hedonic_prep.get_feature_names_out())
 
     hedonic_time_model = Ridge(alpha=5.0)
     hedonic_time_model.fit(X_hedonic, np.log(df["price_per_sqm"].values))
@@ -191,7 +213,7 @@ def train_and_evaluate() -> None:
     months_sorted = sorted(df["snapshot_month"].unique())
     index_values = [100.0]
     for m in months_sorted[1:]:
-        coef = hedonic_time_model.coef_[list(X_hedonic.columns).index(f"m_{m}")]
+        coef = hedonic_time_model.coef_[hedonic_feature_names.index(f"month__snapshot_month_{m}")]
         index_values.append(100.0 * np.exp(coef))
 
     post_bk2_monthly_growth = (index_values[-1] / index_values[5]) ** (1 / 5) - 1
@@ -208,21 +230,3 @@ def train_and_evaluate() -> None:
     print(f"2024_12 Projection (Downturn scenario): {stress_forecast[-1]:.1f} pts ({(stress_forecast[-1]/index_values[-1]-1)*100:+.1f}% vs Jun 2024)")
 
     plt.figure(figsize=(10, 5))
-    plt.plot(months_sorted, index_values, marker="o", lw=2.5, color="#1f77b4", label="Hedonic Price Index (Observed)")
-    x_future = [months_sorted[-1]] + future_months
-    plt.plot(x_future, [index_values[-1]] + base_forecast, "--o", color="#2ca02c", label="Baseline Projection (Post-BK2 Trend)")
-    plt.plot(x_future, [index_values[-1]] + stagnation_forecast, "--s", color="#ff7f0e", label="Stabilization Scenario (+0.2% m/m)")
-    plt.plot(x_future, [index_values[-1]] + stress_forecast, "--^", color="#d62728", label="Correction Scenario (-1.2% m/m)")
-    plt.axvline("2023_12", color="gray", linestyle=":", label="End of BK2% Subsidy Program")
-    plt.xticks(rotation=45)
-    plt.ylabel("Constant-Quality Price Index (2023_08 = 100)")
-    plt.title("Warsaw Residential Hedonic Price Index & H2 2024 Scenarios")
-    plt.legend()
-    plt.grid(alpha=0.3)
-    plt.tight_layout()
-    plt.savefig(FIGURES_DIR / "03_hedonic_index_forecast.png", dpi=150)
-    plt.close()
-
-
-if __name__ == "__main__":
-    train_and_evaluate()
