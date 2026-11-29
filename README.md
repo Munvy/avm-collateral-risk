@@ -10,7 +10,6 @@ From a retail banking perspective (aligned with **KNF Recommendation S** and **I
 
 ---
 
-
 ## Architecture & Pipeline Structure
 
 ```text
