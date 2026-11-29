@@ -9,12 +9,15 @@ PREDICTIONS_PATH = PROJECT_ROOT / "data" / "processed" / "avm_predictions.parque
 FIGURES_DIR = PROJECT_ROOT / "reports" / "figures"
 PORTFOLIO_OUTPUT_PATH = PROJECT_ROOT / "data" / "processed" / "mortgage_stress_results.parquet"
 
-FORCED_SALE_HAIRCUT = 0.20   # 20% forced-sale / foreclosure discount
-WORKOUT_COST_RATE = 0.05     # 5% legal & recovery workout costs relative to EAD
+FORCED_SALE_HAIRCUT = 0.20      # 20% forced-sale / foreclosure discount
+WORKOUT_COST_RATE = 0.05        # 5% legal & recovery workout costs relative to EAD
+RECOVERY_HORIZON_YEARS = 2.0    # Average court foreclosure timeline in Poland
+EFFECTIVE_INTEREST_RATE = 0.065 # 6.5% EIR discount rate under IFRS 9
 
 
 def compute_secured_lgd(ead: np.ndarray, collateral_value: np.ndarray) -> np.ndarray:
-    net_recovery = collateral_value * (1.0 - FORCED_SALE_HAIRCUT)
+    discount_factor = 1.0 / ((1.0 + EFFECTIVE_INTEREST_RATE) ** RECOVERY_HORIZON_YEARS)
+    net_recovery = collateral_value * (1.0 - FORCED_SALE_HAIRCUT) * discount_factor
     raw_lgd = (ead - net_recovery) / ead + WORKOUT_COST_RATE
     return np.clip(raw_lgd, 0.0, 1.0)
 
@@ -24,11 +27,12 @@ def run_collateral_stress_test() -> None:
         raise FileNotFoundError(f"Missing file {PREDICTIONS_PATH}. Run 03_train_avm.py first.")
 
     FIGURES_DIR.mkdir(parents=True, exist_ok=True)
-    con = duckdb.connect()
-    df = con.execute(f"SELECT * FROM read_parquet('{PREDICTIONS_PATH.as_posix()}')").df()
+    with duckdb.connect() as con:
+        df = con.execute(f"SELECT * FROM read_parquet('{PREDICTIONS_PATH.as_posix()}')").df()
 
+    # Origination LTV capped at 90% in compliance with KNF Recommendation S
     rng = np.random.default_rng(seed=42)
-    origination_ltv = np.clip(rng.normal(loc=0.72, scale=0.14, size=len(df)), 0.25, 0.95)
+    origination_ltv = np.clip(rng.normal(loc=0.72, scale=0.14, size=len(df)), 0.25, 0.90)
     df["ead_pln"] = df["price"] * origination_ltv
 
     scenarios = {
@@ -61,8 +65,11 @@ def run_collateral_stress_test() -> None:
         df[f"lgd_s{key}"] = lgd
 
     summary_df = pd.DataFrame(summary_rows)
-    print("=== MORTGAGE COLLATERAL STRESS-TEST (WARSAW PORTFOLIO, N = 6,598) ===")
-    print(f"Assumptions: Forced-sale haircut = {FORCED_SALE_HAIRCUT:.0%}, Workout costs = {WORKOUT_COST_RATE:.0%} EAD\n")
+    print(f"=== MORTGAGE COLLATERAL STRESS-TEST (WARSAW PORTFOLIO, N = {len(df):,}) ===")
+    print(
+        f"Assumptions: Haircut = {FORCED_SALE_HAIRCUT:.0%}, Workout costs = {WORKOUT_COST_RATE:.0%} EAD, "
+        f"IFRS 9 Discounting = {EFFECTIVE_INTEREST_RATE:.1%} EIR over {RECOVERY_HORIZON_YEARS:.0f} yrs\n"
+    )
     print(summary_df.round(2).to_string(index=False))
 
     df["ltv_bucket"] = pd.cut(
