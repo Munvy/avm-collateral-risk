@@ -94,12 +94,13 @@ def run_ingest() -> None:
     # 3. Filtracja skrajnych anomalii cenowych metodą Tukey's IQR na cenie za m2
     # (eliminacja błędów wpisu, np. 1 500 PLN/m2 lub 95 000 PLN/m2 dla luksusowych apartamentów niestandardowych)
     bounds = con.execute(
-        """
-        SELECT
-            QUANTILE_CONT(price_per_sqm, 0.25) AS q1,
-            QUANTILE_CONT(price_per_sqm, 0.75) AS q3
-        FROM deduplicated_warsaw;
-        """
+    """
+    SELECT
+        QUANTILE_CONT(price_per_sqm, 0.25) AS q1,
+        QUANTILE_CONT(price_per_sqm, 0.75) AS q3
+    FROM deduplicated_warsaw
+    WHERE snapshot_month < '2024_06';
+    """
     ).fetchone()
 
     q1, q3 = bounds[0], bounds[1]
