@@ -230,3 +230,21 @@ def train_and_evaluate() -> None:
     print(f"2024_12 Projection (Downturn scenario): {stress_forecast[-1]:.1f} pts ({(stress_forecast[-1]/index_values[-1]-1)*100:+.1f}% vs Jun 2024)")
 
     plt.figure(figsize=(10, 5))
+    plt.plot(months_sorted, index_values, marker="o", lw=2.5, color="#1f77b4", label="Hedonic Price Index (Observed)")
+    x_future = [months_sorted[-1]] + future_months
+    plt.plot(x_future, [index_values[-1]] + base_forecast, "--o", color="#2ca02c", label="Baseline Projection (Post-BK2 Trend)")
+    plt.plot(x_future, [index_values[-1]] + stagnation_forecast, "--s", color="#ff7f0e", label="Stabilization Scenario (+0.2% m/m)")
+    plt.plot(x_future, [index_values[-1]] + stress_forecast, "--^", color="#d62728", label="Correction Scenario (-1.2% m/m)")
+    plt.axvline("2023_12", color="gray", linestyle=":", label="End of BK2% Subsidy Program")
+    plt.xticks(rotation=45)
+    plt.ylabel("Constant-Quality Price Index (2023_08 = 100)")
+    plt.title("Warsaw Residential Hedonic Price Index & H2 2024 Scenarios")
+    plt.legend()
+    plt.grid(alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(FIGURES_DIR / "03_hedonic_index_forecast.png", dpi=150)
+    plt.close()
+
+
+if __name__ == "__main__":
+    train_and_evaluate()
